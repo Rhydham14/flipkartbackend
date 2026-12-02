@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: flipkartbackend
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: FLIPKART_BASE_URL
+        value: https://api.flipkart.net
+      - key: CORS_ORIGIN
+        sync: false
