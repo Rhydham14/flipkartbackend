@@ -61,7 +61,7 @@ r.get('/lookup', wrap(async (req, res) => {
   const mapped = await Listing.findOne({ productId: fsn }).select('sku title').lean();
   const out = { fsn, found: false, alreadyMapped: mapped ? { sku: mapped.sku, title: mapped.title } : null };
 
-  const page = await fetch(`https://www.flipkart.com/product/p/itme?pid=${fsn}`, {
+  const page = await fetch(`${require('../config').flipkartSiteUrl}/product/p/itme?pid=${fsn}`, {
     headers: { 'User-Agent': UA, 'Accept-Language': 'en-IN' },
     signal: AbortSignal.timeout(25000),
   }).catch(() => null);

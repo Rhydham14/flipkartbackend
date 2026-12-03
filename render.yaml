@@ -1,17 +1,31 @@
+# Render Blueprint: backend API only. Database is MongoDB Atlas, frontend is on Vercel.
+# Secrets marked sync:false are entered in the Render dashboard, never committed.
 services:
   - type: web
     name: flipkartbackend
     runtime: node
-    plan: free
+    plan: free # the free plan sleeps when idle, which pauses the background sync; use starter to keep it always on
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /health
     envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "20"
+      - key: HOST
+        value: 0.0.0.0
+      - key: TRUST_PROXY
+        value: "1"
       - key: MONGODB_URI
         sync: false
       - key: ENCRYPTION_KEY
         sync: false
-      - key: FLIPKART_BASE_URL
-        value: https://api.flipkart.net
+      - key: APP_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
       - key: CORS_ORIGIN
         sync: false
+      - key: FLIPKART_BASE_URL
+        value: https://api.flipkart.net
