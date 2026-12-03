@@ -28,6 +28,7 @@ app.use('/api/gemini', require('./routes/gemini'));
 app.use('/api/mapping', require('./routes/mapping'));
 app.use('/api/fulfilment', require('./routes/fulfilment'));
 app.use('/api/tasks', require('./routes/tasks'));
+app.use('/api/notifications', require('./routes/notifications'));
 app.use('/api', require('./routes/api'));
 
 // Last-resort error handler: never leak stack traces in production.
