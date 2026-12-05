@@ -100,7 +100,7 @@ const BankTxn = mongoose.model(
       date: { type: Date, default: Date.now, index: true },
       type: { type: String, enum: ['credit', 'debit'] },
       amount: Number,
-      category: String, // settlement | return_debit | cancel_debit | expense | investment | withdrawal | other
+      category: String, // sale | settlement | stock_purchase | return_debit | cancel_debit | expense | investment | withdrawal | other
       ref: String,
       note: String,
       auto: { type: Boolean, default: false },

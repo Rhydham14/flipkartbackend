@@ -84,7 +84,23 @@ r.post('/inventory', wrap(async (req, res) => {
   const title = String(b.title || sku).trim().slice(0, 200);
   await A.InventoryItem.create({ sku, title, costPrice, bankSettlement, stock: 0, reorderLevel: Math.max(0, Math.floor(Number(b.reorderLevel) || 0)) });
   const qty = Math.floor(Number(b.stock) || 0);
-  if (qty > 0) await acc.moveStock({ sku, qty, type: 'opening', ref: acc.manualRef(), note: 'Opening stock', title });
+  if (qty > 0) {
+    const ref = acc.manualRef();
+    const at = dateOrNow(b.date);
+    await acc.moveStock({ sku, qty, type: 'opening', ref, note: 'Opening stock', title, at, unitCost: costPrice });
+    const purchaseTotal = round(qty * costPrice);
+    if (b.paidFromBank === true && purchaseTotal > 0) {
+      await A.BankTxn.create({
+        date: at,
+        type: 'debit',
+        amount: purchaseTotal,
+        category: 'stock_purchase',
+        ref,
+        note: `Stock purchase: ${title} ×${qty}`,
+        auto: true,
+      });
+    }
+  }
   res.json({ ok: true });
 }));
 
@@ -109,13 +125,49 @@ r.patch('/inventory/:sku', wrap(async (req, res) => {
 
 // Add stock you bought/returned, or remove damaged/lost/corrected units. qty can be positive or negative.
 r.post('/inventory/:sku/adjust', wrap(async (req, res) => {
-  const qty = Math.trunc(Number(req.body?.qty));
+  const b = req.body || {};
+  const qty = Math.trunc(Number(b.qty));
   if (!Number.isFinite(qty) || qty === 0) throw fail(400, 'Enter how many units to add (or a negative number to remove).');
   const item = await A.InventoryItem.findOne({ sku: req.params.sku }).lean();
   if (!item) throw fail(404, 'No such product.');
-  const type = ['purchase', 'return', 'adjust', 'damage'].includes(req.body?.type) ? req.body.type : 'adjust';
-  await acc.moveStock({ sku: item.sku, qty, type, ref: acc.manualRef(), note: String(req.body?.note || '').slice(0, 200), title: item.title });
+  const type = ['purchase', 'return', 'adjust', 'damage'].includes(b.type) ? b.type : 'adjust';
+  const at = dateOrNow(b.date);
+  const ref = acc.manualRef();
+  const note = String(b.note || '').slice(0, 200);
+
+  let unitCost = item.costPrice || 0;
+  let purchaseTotal = round(Math.abs(qty) * unitCost);
+  if (type === 'purchase' && qty > 0 && b.amount !== undefined && b.amount !== '') {
+    purchaseTotal = round(b.amount);
+    if (!Number.isFinite(purchaseTotal) || purchaseTotal < 0) throw fail(400, 'Purchase amount must be 0 or more.');
+    unitCost = round(purchaseTotal / qty);
+  }
+
+  await acc.moveStock({ sku: item.sku, qty, type, ref, note, title: item.title, at, unitCost });
+
+  if (type === 'purchase' && qty > 0 && b.paidFromBank === true && purchaseTotal > 0) {
+    await A.BankTxn.create({
+      date: at,
+      type: 'debit',
+      amount: purchaseTotal,
+      category: 'stock_purchase',
+      ref,
+      note: note || `Stock purchase: ${item.title || item.sku} ×${qty}`,
+      auto: true,
+    });
+  }
+
   res.json(await A.InventoryItem.findOne({ sku: item.sku }).lean());
+}));
+
+r.delete('/inventory/:sku/moves/:moveId', wrap(async (req, res) => {
+  const move = await A.StockMove.findOne({ _id: req.params.moveId, sku: req.params.sku });
+  if (!move) throw fail(404, 'No such stock entry.');
+  if (!String(move.ref || '').startsWith('manual:')) throw fail(400, 'Entries linked to a sale must be deleted from Sales.');
+  await A.InventoryItem.updateOne({ sku: move.sku }, { $inc: { stock: -move.qty } });
+  await A.BankTxn.deleteMany({ ref: move.ref, category: 'stock_purchase', auto: true });
+  await move.deleteOne();
+  res.json({ ok: true });
 }));
 
 r.delete('/inventory/:sku', wrap(async (req, res) => {
