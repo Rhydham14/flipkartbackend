@@ -1,7 +1,9 @@
-// Standalone Accounts API: inventory, manual sales & returns, expenses, bank, investment, and profit & loss.
+// Standalone Accounts API: inventory, SKU mappings, automated & manual sales & returns, expenses, bank, investment, and profit & loss.
 const express = require('express');
+const { Listing } = require('../models');
 const A = require('../models/accounts');
 const acc = require('../lib/accounts');
+const autoSales = require('../lib/autoSales');
 
 const { round, fail } = acc;
 const r = express.Router();
@@ -178,10 +180,209 @@ r.delete('/inventory/:sku', wrap(async (req, res) => {
 
 r.get('/inventory/:sku/moves', wrap(async (req, res) => res.json(await A.StockMove.find({ sku: req.params.sku }).sort({ at: -1 }).limit(100).lean())));
 
+// ---------- product SKU mappings (Flipkart SKUs -> 1 or more OG SKUs with unit qty) ----------
+async function validateAndMergeComboItems(rawItems, validOg) {
+  if (!Array.isArray(rawItems) || !rawItems.length) throw fail(400, 'Add at least one OG SKU.');
+  const merged = new Map();
+  for (const item of rawItems) {
+    const ogSku = String(item.ogSku || '').trim();
+    const qty = Math.trunc(Number(item.qty ?? 1));
+    if (!ogSku || !validOg.has(ogSku)) throw fail(400, `OG SKU "${ogSku || '—'}" was not found in Accounts Inventory.`);
+    if (!Number.isFinite(qty) || qty < 1) throw fail(400, `Quantity for "${ogSku}" must be at least 1.`);
+    merged.set(ogSku, (merged.get(ogSku) || 0) + qty);
+  }
+  return [...merged.entries()].map(([ogSku, qty]) => ({ ogSku, qty }));
+}
+
+function enrichComboItems(items, invMap) {
+  const enriched = items.map((x) => {
+    const inv = invMap.get(x.ogSku);
+    return {
+      ogSku: x.ogSku,
+      qty: x.qty,
+      ogTitle: inv?.title || x.ogSku,
+      ogStock: inv?.stock ?? 0,
+      ogCostPrice: inv?.costPrice ?? 0,
+      ogBankSettlement: inv?.bankSettlement ?? 0,
+    };
+  });
+  const totalCost = round(enriched.reduce((a, x) => a + x.ogCostPrice * x.qty, 0));
+  const totalSettlement = round(enriched.reduce((a, x) => a + x.ogBankSettlement * x.qty, 0));
+  const totalUnits = enriched.reduce((a, x) => a + x.qty, 0);
+  return { enriched, totalCost, totalSettlement, totalUnits };
+}
+
+async function listEnrichedCombos(invMap) {
+  const combos = await A.ComboTemplate.find().sort({ name: 1 }).lean();
+  return combos.map((c) => {
+    const norm = autoSales.normalizeMapItems(c);
+    const { enriched, totalCost, totalSettlement, totalUnits } = enrichComboItems(norm, invMap);
+    return {
+      ...c,
+      items: enriched,
+      summary: enriched.map((x) => `${x.ogTitle} ×${x.qty}`).join(' + '),
+      totalCost,
+      totalSettlement,
+      totalUnits,
+    };
+  });
+}
+
+r.get('/combos', wrap(async (req, res) => {
+  const inventory = await A.InventoryItem.find().sort({ title: 1 }).lean();
+  const invMap = new Map(inventory.map((i) => [i.sku, i]));
+  res.json(await listEnrichedCombos(invMap));
+}));
+
+r.post('/combos', wrap(async (req, res) => {
+  const b = req.body || {};
+  const name = String(b.name || '').trim().slice(0, 100);
+  if (!name) throw fail(400, 'Enter a combo name.');
+  const inventory = await A.InventoryItem.find().select('sku').lean();
+  const validOg = new Set(inventory.map((i) => i.sku));
+  const items = await validateAndMergeComboItems(b.items, validOg);
+  const note = String(b.note || '').trim().slice(0, 200);
+  const doc = await A.ComboTemplate.findOneAndUpdate(
+    { name },
+    { $set: { name, items, note } },
+    { upsert: true, new: true }
+  );
+  res.json({ ok: true, combo: doc });
+}));
+
+r.delete('/combos/:id', wrap(async (req, res) => {
+  const deleted = await A.ComboTemplate.findByIdAndDelete(req.params.id);
+  if (!deleted) throw fail(404, 'Saved combo not found.');
+  res.json({ ok: true });
+}));
+
+r.get('/sku-mappings', wrap(async (req, res) => {
+  const [mappings, inventory, listings, unmapped] = await Promise.all([
+    A.ProductSkuMap.find().sort({ flipkartSku: 1 }).lean(),
+    A.InventoryItem.find().sort({ title: 1 }).lean(),
+    Listing.find().select('sku title status imageUrl sellingPrice productId').sort({ title: 1 }).lean(),
+    autoSales.getUnmappedDelivered(),
+  ]);
+
+  const invMap = new Map(inventory.map((i) => [i.sku, i]));
+  const listMap = new Map(listings.map((l) => [l.sku, l]));
+  const mapByFk = new Map(mappings.map((m) => [m.flipkartSku, m]));
+  const combos = await listEnrichedCombos(invMap);
+
+  res.json({
+    mappings: mappings.map((m) => {
+      const lst = listMap.get(m.flipkartSku);
+      const { enriched: normItems, totalCost, totalSettlement, totalUnits } = enrichComboItems(
+        autoSales.normalizeMapItems(m),
+        invMap
+      );
+      return {
+        ...m,
+        items: normItems,
+        ogSku: normItems[0]?.ogSku || m.ogSku || '',
+        ogTitle: normItems.map((x) => `${x.ogTitle}${x.qty > 1 ? ` ×${x.qty}` : ''}`).join(' + '),
+        ogStock: normItems[0]?.ogStock ?? null,
+        ogCostPrice: totalCost,
+        ogBankSettlement: totalSettlement,
+        totalUnits,
+        isCombo: normItems.length > 1 || totalUnits > 1,
+        listingTitle: lst?.title || null,
+        listingStatus: lst?.status || null,
+        imageUrl: lst?.imageUrl || null,
+        sellingPrice: lst?.sellingPrice ?? null,
+      };
+    }),
+    inventory,
+    combos,
+    unmappedListings: listings
+      .filter((l) => !mapByFk.has(l.sku) && !invMap.has(l.sku))
+      .map((l) => ({
+        flipkartSku: l.sku,
+        title: l.title,
+        status: l.status,
+        imageUrl: l.imageUrl,
+        sellingPrice: l.sellingPrice,
+      })),
+    unmappedDeliveredCount: unmapped.orders.length,
+    unmappedDeliveredSkus: unmapped.unmappedSkus,
+  });
+}));
+
+r.post('/sku-mappings', wrap(async (req, res) => {
+  const b = req.body || {};
+  const list = Array.isArray(b.mappings)
+    ? b.mappings
+    : [{ flipkartSku: b.flipkartSku, items: b.items, ogSku: b.ogSku, qty: b.qty, note: b.note }];
+  if (!list.length) throw fail(400, 'Add at least one SKU mapping.');
+
+  const inventory = await A.InventoryItem.find().select('sku').lean();
+  const validOg = new Set(inventory.map((i) => i.sku));
+
+  const ops = [];
+  for (const row of list) {
+    const flipkartSku = String(row.flipkartSku || '').trim();
+    const note = String(row.note || '').trim().slice(0, 200);
+    if (!flipkartSku) throw fail(400, 'Enter the Flipkart SKU.');
+
+    const rawItems = Array.isArray(row.items) && row.items.length
+      ? row.items
+      : row.ogSku
+        ? [{ ogSku: row.ogSku, qty: row.qty ?? 1 }]
+        : [];
+    const items = await validateAndMergeComboItems(rawItems, validOg);
+    ops.push({ flipkartSku, ogSku: items[0].ogSku, items, note });
+  }
+
+  for (const op of ops) {
+    await A.ProductSkuMap.findOneAndUpdate(
+      { flipkartSku: op.flipkartSku },
+      { $set: { flipkartSku: op.flipkartSku, ogSku: op.ogSku, items: op.items, note: op.note } },
+      { upsert: true, new: true }
+    );
+  }
+
+  let savedCombo = null;
+  const saveComboName = String(b.saveComboName || '').trim().slice(0, 100);
+  if (saveComboName && ops.length === 1) {
+    savedCombo = await A.ComboTemplate.findOneAndUpdate(
+      { name: saveComboName },
+      { $set: { name: saveComboName, items: ops[0].items, note: ops[0].note } },
+      { upsert: true, new: true }
+    );
+  }
+
+  const syncResult = await autoSales.syncFlipkartToAccounts();
+  res.json({ ok: true, savedCount: ops.length, savedCombo, syncResult });
+}));
+
+r.delete('/sku-mappings/:id', wrap(async (req, res) => {
+  const deleted = await A.ProductSkuMap.findByIdAndDelete(req.params.id);
+  if (!deleted) throw fail(404, 'SKU mapping not found.');
+  res.json({ ok: true });
+}));
+
 // ---------- sales & returns ----------
+r.get('/sales/unmapped', wrap(async (req, res) => {
+  const [unmapped, inventory] = await Promise.all([
+    autoSales.getUnmappedDelivered(),
+    A.InventoryItem.find().sort({ title: 1 }).select('sku title stock costPrice bankSettlement').lean(),
+  ]);
+  const invMap = new Map(inventory.map((i) => [i.sku, i]));
+  const combos = await listEnrichedCombos(invMap);
+  res.json({ ...unmapped, inventory, combos });
+}));
+
+r.post('/sales/sync', wrap(async (req, res) => {
+  const result = await autoSales.syncFlipkartToAccounts();
+  res.json({ ok: true, ...result });
+}));
+
 r.get('/sales', wrap(async (req, res) => {
   const { from, to } = acc.parseRange(req.query);
-  const sales = await A.Sale.find({ shippedAt: { $gte: from, $lte: to } }).sort({ shippedAt: -1 }).limit(1000).lean();
+  const [sales, unmapped] = await Promise.all([
+    A.Sale.find({ shippedAt: { $gte: from, $lte: to } }).sort({ shippedAt: -1 }).limit(1000).lean(),
+    autoSales.getUnmappedDelivered(),
+  ]);
   const legacyIds = sales.filter((s) => typeof s.fee !== 'number').map((s) => s.shipmentId);
   const sets = legacyIds.length
     ? new Map((await A.Settlement.find({ shipmentId: { $in: legacyIds } }).select('shipmentId fee status').lean()).map((s) => [s.shipmentId, s]))
@@ -193,10 +394,13 @@ r.get('/sales', wrap(async (req, res) => {
     return { ...s, cost, fee, profit: s.voided ? 0 : round(s.amount - cost - fee) };
   });
   const live = rows.filter((x) => !x.voided);
+  const units = live.reduce((a, x) => a + (x.items || []).reduce((b, i) => b + (i.quantity || 1), 0), 0);
   res.json({
     rows,
+    unmappedCount: unmapped.orders.length,
     totals: {
       orders: live.length,
+      units,
       revenue: round(live.reduce((a, x) => a + x.amount, 0)),
       cost: round(live.reduce((a, x) => a + x.cost, 0)),
       fees: round(live.reduce((a, x) => a + x.fee, 0)),
@@ -283,18 +487,24 @@ r.post('/sales/:id/return', wrap(async (req, res) => {
   sale.returnAmount = refundAmount;
 
   if (b.restock) {
+    const bySku = new Map();
     for (const it of sale.items || []) {
       if (!it.sku) continue;
-      const asked = Number(b.quantities?.[it.sku] ?? it.quantity);
-      const qty = Math.max(0, Math.min(Number.isFinite(asked) ? Math.floor(asked) : 0, it.quantity));
+      const cur = bySku.get(it.sku) || { qty: 0, title: it.title };
+      cur.qty += Math.max(0, Math.floor(Number(it.quantity) || 0));
+      bySku.set(it.sku, cur);
+    }
+    for (const [sku, info] of bySku.entries()) {
+      const asked = Number(b.quantities?.[sku] ?? info.qty);
+      const qty = Math.max(0, Math.min(Number.isFinite(asked) ? Math.floor(asked) : 0, info.qty));
       if (qty > 0) {
         await acc.moveStock({
-          sku: it.sku,
+          sku,
           qty,
           type: 'return',
           ref: 'return:' + sale._id,
           note: note || `Return ${sale.orderId || ''}`.trim(),
-          title: it.title,
+          title: info.title,
           at: date,
           createIfMissing: false,
         });

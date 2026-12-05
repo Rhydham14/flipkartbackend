@@ -64,7 +64,10 @@ const Sale = mongoose.model(
       txnId: String,
       returnTxnId: String,
       note: String,
-      items: [{ sku: String, title: String, quantity: Number, price: Number, cost: Number }],
+      items: [{ sku: String, flipkartSku: String, orderQty: Number, comboQty: Number, title: String, quantity: Number, price: Number, cost: Number }],
+      source: { type: String, default: 'manual' }, // manual | auto_flipkart
+      orderItemIds: [String],
+      returnId: String,
       voided: { type: Boolean, default: false }, // returned or cancelled
       returnedAt: Date,
       returnAmount: Number,
@@ -149,4 +152,41 @@ const PendingAction = mongoose.model(
   )
 );
 
-module.exports = { AccountSettings, InventoryItem, StockMove, Sale, Settlement, BankTxn, Expense, PendingAction };
+// Maps a Flipkart listing SKU to one or more canonical OG SKUs in InventoryItem (supports single items, multipacks, and combos).
+const ProductSkuMap = mongoose.model(
+  'ProductSkuMap',
+  new Schema(
+    {
+      flipkartSku: { type: String, unique: true, index: true },
+      ogSku: { type: String, index: true }, // legacy single-SKU field; kept for backwards compatibility
+      items: [
+        {
+          ogSku: { type: String, required: true },
+          qty: { type: Number, default: 1, min: 1 },
+        },
+      ],
+      note: String,
+    },
+    { timestamps: true }
+  )
+);
+
+// Reusable combo presets (e.g. "Pack of 3": 2x square + 1x circle) to speed up mapping new Flipkart SKUs.
+const ComboTemplate = mongoose.model(
+  'ComboTemplate',
+  new Schema(
+    {
+      name: { type: String, required: true, trim: true, unique: true },
+      items: [
+        {
+          ogSku: { type: String, required: true },
+          qty: { type: Number, default: 1, min: 1 },
+        },
+      ],
+      note: String,
+    },
+    { timestamps: true }
+  )
+);
+
+module.exports = { AccountSettings, InventoryItem, StockMove, Sale, Settlement, BankTxn, Expense, PendingAction, ProductSkuMap, ComboTemplate };
