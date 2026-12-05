@@ -1,7 +1,5 @@
-// Accounts API: inventory, sales, expenses, bank and settlements, investment, profit and loss, and the return/cancel inbox.
+// Standalone Accounts API: inventory, manual sales & returns, expenses, bank, investment, and profit & loss.
 const express = require('express');
-const config = require('../config');
-const { Listing } = require('../models');
 const A = require('../models/accounts');
 const acc = require('../lib/accounts');
 
@@ -22,51 +20,28 @@ const dateOrNow = (v) => {
 };
 
 // ---------- start / settings ----------
-async function importListings() {
-  const have = new Set((await A.InventoryItem.find().select('sku').lean()).map((i) => i.sku));
-  const listings = await Listing.find().select('sku title stock').lean();
-  let added = 0;
-  for (const l of listings) {
-    if (!l.sku || have.has(l.sku)) continue;
-    await A.InventoryItem.create({ sku: l.sku, title: l.title || l.sku, stock: 0 });
-    await acc.moveStock({ sku: l.sku, qty: Math.max(0, l.stock || 0), type: 'opening', ref: 'open:' + l.sku, note: 'Opening stock', title: l.title });
-    added++;
-  }
-  return added;
-}
-
 r.post('/start', wrap(async (req, res) => {
   if (acc.isStarted(await acc.getSettings())) throw fail(409, 'Accounts are already started.');
   const openingBalance = round(req.body?.openingBalance);
-  const feePercent = round(req.body?.feePercent);
   if (!Number.isFinite(openingBalance)) throw fail(400, 'Enter your current bank balance (0 if none).');
-  if (!Number.isFinite(feePercent) || feePercent < 0 || feePercent >= 100) throw fail(400, 'Fees must be between 0 and 99 percent.');
-  const imported = await importListings(); // opening stock = what Flipkart shows now
   await A.AccountSettings.findOneAndUpdate(
     { key: 'default' },
-    { key: 'default', startedAt: new Date(), openingBalance, feePercent, settlementDays: config.settlementDays },
+    { key: 'default', startedAt: new Date(), openingBalance },
     { upsert: true }
   );
-  res.json({ ok: true, imported });
+  res.json({ ok: true });
 }));
 
 r.patch('/settings', wrap(async (req, res) => {
   const set = {};
-  if (req.body?.feePercent !== undefined) {
-    const f = round(req.body.feePercent);
-    if (!Number.isFinite(f) || f < 0 || f >= 100) throw fail(400, 'Fees must be between 0 and 99 percent.');
-    set.feePercent = f;
-  }
   if (req.body?.openingBalance !== undefined) {
     const o = round(req.body.openingBalance);
     if (!Number.isFinite(o)) throw fail(400, 'Opening balance must be a number.');
     set.openingBalance = o;
   }
-  await A.AccountSettings.updateOne({ key: 'default' }, { $set: set });
+  if (Object.keys(set).length) await A.AccountSettings.updateOne({ key: 'default' }, { $set: set });
   res.json({ ok: true });
 }));
-
-r.post('/process', wrap(async (req, res) => res.json(await acc.process())));
 
 r.get('/overview', wrap(async (req, res) => {
   const { from, to } = acc.parseRange(req.query);
@@ -82,20 +57,34 @@ r.get('/pnl', wrap(async (req, res) => {
 // ---------- inventory ----------
 r.get('/inventory', wrap(async (req, res) => {
   const items = await A.InventoryItem.find().sort({ title: 1 }).lean();
-  res.json(items.map((i) => ({ ...i, value: round(Math.max(0, i.stock) * (i.costPrice || 0)), low: i.reorderLevel > 0 && i.stock <= i.reorderLevel })));
+  res.json(items.map((i) => {
+    const cost = i.costPrice || 0;
+    const settlement = i.bankSettlement || 0;
+    const unitProfit = round(settlement - cost);
+    return {
+      ...i,
+      costPrice: cost,
+      bankSettlement: settlement,
+      unitProfit,
+      value: round(Math.max(0, i.stock) * cost),
+      low: i.reorderLevel > 0 && i.stock <= i.reorderLevel,
+    };
+  }));
 }));
-
-r.post('/inventory/import', wrap(async (req, res) => res.json({ added: await importListings() })));
 
 r.post('/inventory', wrap(async (req, res) => {
   const b = req.body || {};
   const sku = String(b.sku || '').trim();
   if (!sku) throw fail(400, 'Enter the SKU.');
   if (await A.InventoryItem.exists({ sku })) throw fail(409, 'This SKU is already in your inventory.');
-  const costPrice = Math.max(0, round(b.costPrice));
-  await A.InventoryItem.create({ sku, title: String(b.title || sku).trim().slice(0, 200), costPrice, stock: 0, reorderLevel: Math.max(0, Math.floor(Number(b.reorderLevel) || 0)) });
+  const costPrice = round(b.costPrice || 0);
+  if (!Number.isFinite(costPrice) || costPrice < 0) throw fail(400, 'Purchase cost must be 0 or more.');
+  const bankSettlement = round(b.bankSettlement || 0);
+  if (!Number.isFinite(bankSettlement) || bankSettlement < 0) throw fail(400, 'Bank settlement must be 0 or more.');
+  const title = String(b.title || sku).trim().slice(0, 200);
+  await A.InventoryItem.create({ sku, title, costPrice, bankSettlement, stock: 0, reorderLevel: Math.max(0, Math.floor(Number(b.reorderLevel) || 0)) });
   const qty = Math.floor(Number(b.stock) || 0);
-  if (qty > 0) await acc.moveStock({ sku, qty, type: 'opening', ref: acc.manualRef(), note: 'Opening stock', title: b.title });
+  if (qty > 0) await acc.moveStock({ sku, qty, type: 'opening', ref: acc.manualRef(), note: 'Opening stock', title });
   res.json({ ok: true });
 }));
 
@@ -103,8 +92,13 @@ r.patch('/inventory/:sku', wrap(async (req, res) => {
   const set = {};
   if (req.body?.costPrice !== undefined) {
     const c = round(req.body.costPrice);
-    if (!Number.isFinite(c) || c < 0) throw fail(400, 'Cost price must be 0 or more.');
+    if (!Number.isFinite(c) || c < 0) throw fail(400, 'Purchase cost must be 0 or more.');
     set.costPrice = c;
+  }
+  if (req.body?.bankSettlement !== undefined) {
+    const bs = round(req.body.bankSettlement);
+    if (!Number.isFinite(bs) || bs < 0) throw fail(400, 'Bank settlement must be 0 or more.');
+    set.bankSettlement = bs;
   }
   if (req.body?.reorderLevel !== undefined) set.reorderLevel = Math.max(0, Math.floor(Number(req.body.reorderLevel) || 0));
   if (req.body?.title !== undefined) set.title = String(req.body.title).trim().slice(0, 200);
@@ -113,32 +107,183 @@ r.patch('/inventory/:sku', wrap(async (req, res) => {
   res.json(out);
 }));
 
-// Add stock you bought, or take off damaged/lost units. qty can be negative.
+// Add stock you bought/returned, or remove damaged/lost/corrected units. qty can be positive or negative.
 r.post('/inventory/:sku/adjust', wrap(async (req, res) => {
   const qty = Math.trunc(Number(req.body?.qty));
   if (!Number.isFinite(qty) || qty === 0) throw fail(400, 'Enter how many units to add (or a negative number to remove).');
   const item = await A.InventoryItem.findOne({ sku: req.params.sku }).lean();
   if (!item) throw fail(404, 'No such product.');
-  const type = ['purchase', 'adjust', 'damage'].includes(req.body?.type) ? req.body.type : 'adjust';
+  const type = ['purchase', 'return', 'adjust', 'damage'].includes(req.body?.type) ? req.body.type : 'adjust';
   await acc.moveStock({ sku: item.sku, qty, type, ref: acc.manualRef(), note: String(req.body?.note || '').slice(0, 200), title: item.title });
   res.json(await A.InventoryItem.findOne({ sku: item.sku }).lean());
 }));
 
+r.delete('/inventory/:sku', wrap(async (req, res) => {
+  const item = await A.InventoryItem.findOneAndDelete({ sku: req.params.sku });
+  if (!item) throw fail(404, 'No such product.');
+  res.json({ ok: true });
+}));
+
 r.get('/inventory/:sku/moves', wrap(async (req, res) => res.json(await A.StockMove.find({ sku: req.params.sku }).sort({ at: -1 }).limit(100).lean())));
 
-// ---------- sales ----------
+// ---------- sales & returns ----------
 r.get('/sales', wrap(async (req, res) => {
   const { from, to } = acc.parseRange(req.query);
   const sales = await A.Sale.find({ shippedAt: { $gte: from, $lte: to } }).sort({ shippedAt: -1 }).limit(1000).lean();
-  const sets = new Map((await A.Settlement.find({ shipmentId: { $in: sales.map((s) => s.shipmentId) } }).select('shipmentId fee status expectedAt receivedAt').lean()).map((s) => [s.shipmentId, s]));
+  const legacyIds = sales.filter((s) => typeof s.fee !== 'number').map((s) => s.shipmentId);
+  const sets = legacyIds.length
+    ? new Map((await A.Settlement.find({ shipmentId: { $in: legacyIds } }).select('shipmentId fee status').lean()).map((s) => [s.shipmentId, s]))
+    : new Map();
   const rows = sales.map((s) => {
     const st = sets.get(s.shipmentId);
-    const cost = round(s.items.reduce((a, i) => a + (i.cost || 0) * (i.quantity || 1), 0));
-    const fee = st && st.status !== 'voided' ? st.fee || 0 : 0;
-    return { ...s, cost, fee, profit: s.voided ? 0 : round(s.amount - cost - fee), settlement: st ? { status: st.status, expectedAt: st.expectedAt, receivedAt: st.receivedAt } : null };
+    const cost = round((s.items || []).reduce((a, i) => a + (i.cost || 0) * (i.quantity || 1), 0));
+    const fee = typeof s.fee === 'number' ? (s.voided ? 0 : s.fee) : (st && st.status !== 'voided' ? st.fee || 0 : 0);
+    return { ...s, cost, fee, profit: s.voided ? 0 : round(s.amount - cost - fee) };
   });
   const live = rows.filter((x) => !x.voided);
-  res.json({ rows, totals: { orders: live.length, revenue: round(live.reduce((a, x) => a + x.amount, 0)), cost: round(live.reduce((a, x) => a + x.cost, 0)), fees: round(live.reduce((a, x) => a + x.fee, 0)), profit: round(live.reduce((a, x) => a + x.profit, 0)) } });
+  res.json({
+    rows,
+    totals: {
+      orders: live.length,
+      revenue: round(live.reduce((a, x) => a + x.amount, 0)),
+      cost: round(live.reduce((a, x) => a + x.cost, 0)),
+      fees: round(live.reduce((a, x) => a + x.fee, 0)),
+      profit: round(live.reduce((a, x) => a + x.profit, 0)),
+    },
+  });
+}));
+
+r.post('/sales', wrap(async (req, res) => {
+  const b = req.body || {};
+  const date = dateOrNow(b.date);
+  const rawItems = Array.isArray(b.items) ? b.items : [];
+  if (rawItems.length === 0) throw fail(400, 'Add at least one product to the sale.');
+
+  const items = [];
+  for (const raw of rawItems) {
+    const quantity = Math.trunc(Number(raw.quantity));
+    if (!Number.isFinite(quantity) || quantity <= 0) throw fail(400, 'Each item quantity must be at least 1.');
+    const sku = String(raw.sku || '').trim();
+    const inv = sku ? await A.InventoryItem.findOne({ sku }).select('title costPrice').lean() : null;
+    const title = String(raw.title || inv?.title || sku || '').trim().slice(0, 200);
+    if (!title) throw fail(400, 'Enter a product or SKU for each item.');
+    const price = round(raw.price);
+    if (!Number.isFinite(price) || price < 0) throw fail(400, 'Item amount must be 0 or more.');
+    items.push({ sku: inv ? sku : sku || undefined, title, quantity, price, cost: inv?.costPrice || 0 });
+  }
+
+  const amount = b.amount !== undefined && b.amount !== '' ? money(b.amount, 'Sale amount') : money(items.reduce((a, i) => a + i.price, 0), 'Sale amount');
+  const fee = round(b.fee || 0);
+  if (!Number.isFinite(fee) || fee < 0) throw fail(400, 'Fees must be 0 or more.');
+  const paidToBank = b.paidToBank !== false;
+  const shipmentId = 'sale:' + Date.now() + ':' + Math.random().toString(36).slice(2, 8);
+  const orderId = String(b.orderId || '').trim().slice(0, 80) || shipmentId;
+  const note = String(b.note || '').trim().slice(0, 300);
+
+  const sale = await A.Sale.create({ shipmentId, orderId, shippedAt: date, amount, fee, paidToBank, note, items });
+
+  for (const i of items) {
+    if (i.sku) {
+      await acc.moveStock({
+        sku: i.sku,
+        qty: -i.quantity,
+        type: 'sale',
+        ref: shipmentId,
+        note: `Sale ${orderId}`,
+        title: i.title,
+        at: date,
+        createIfMissing: false,
+      });
+    }
+  }
+
+  const net = round(amount - fee);
+  if (paidToBank && net > 0) {
+    const t = await A.BankTxn.create({
+      date,
+      type: 'credit',
+      amount: net,
+      category: 'sale',
+      ref: shipmentId,
+      note: note || `Sale ${orderId}`,
+      auto: true,
+    });
+    sale.txnId = String(t._id);
+    await sale.save();
+  }
+
+  res.json(sale);
+}));
+
+r.post('/sales/:id/return', wrap(async (req, res) => {
+  const sale = await A.Sale.findById(req.params.id);
+  if (!sale) throw fail(404, 'No such sale.');
+  if (sale.voided) throw fail(409, 'This sale is already marked returned.');
+
+  const b = req.body || {};
+  const refundAmount = round(b.refundAmount ?? b.amount ?? 0);
+  if (!Number.isFinite(refundAmount) || refundAmount < 0) throw fail(400, 'Refund / deduction must be 0 or more.');
+  const date = dateOrNow(b.date);
+  const note = String(b.note || '').trim().slice(0, 300);
+
+  sale.voided = true;
+  sale.returnedAt = date;
+  sale.returnAmount = refundAmount;
+
+  if (b.restock) {
+    for (const it of sale.items || []) {
+      if (!it.sku) continue;
+      const asked = Number(b.quantities?.[it.sku] ?? it.quantity);
+      const qty = Math.max(0, Math.min(Number.isFinite(asked) ? Math.floor(asked) : 0, it.quantity));
+      if (qty > 0) {
+        await acc.moveStock({
+          sku: it.sku,
+          qty,
+          type: 'return',
+          ref: 'return:' + sale._id,
+          note: note || `Return ${sale.orderId || ''}`.trim(),
+          title: it.title,
+          at: date,
+          createIfMissing: false,
+        });
+      }
+    }
+  }
+
+  if (refundAmount > 0) {
+    const t = await A.BankTxn.create({
+      date,
+      type: 'debit',
+      amount: refundAmount,
+      category: 'return_debit',
+      ref: 'return:' + sale._id,
+      note: note || `Return ${sale.orderId || ''}`.trim(),
+      auto: true,
+    });
+    sale.returnTxnId = String(t._id);
+  }
+
+  await A.Settlement.updateOne({ shipmentId: sale.shipmentId, status: 'pending' }, { status: 'voided' });
+  await sale.save();
+  res.json(sale);
+}));
+
+r.delete('/sales/:id', wrap(async (req, res) => {
+  const sale = await A.Sale.findById(req.params.id);
+  if (!sale) throw fail(404, 'No such sale.');
+  const refs = [sale.shipmentId, 'return:' + sale._id];
+  const moves = await A.StockMove.find({ ref: { $in: refs } }).lean();
+  for (const m of moves) {
+    await A.InventoryItem.updateOne({ sku: m.sku }, { $inc: { stock: -m.qty } });
+  }
+  await A.StockMove.deleteMany({ ref: { $in: refs } });
+
+  const txnIds = [sale.txnId, sale.returnTxnId].filter(Boolean);
+  if (txnIds.length) await A.BankTxn.deleteMany({ _id: { $in: txnIds } });
+  await A.BankTxn.deleteMany({ ref: { $in: refs }, auto: true });
+  await A.Settlement.deleteOne({ shipmentId: sale.shipmentId, status: 'pending' });
+  await sale.deleteOne();
+  res.json({ ok: true });
 }));
 
 // ---------- expenses ----------
@@ -168,11 +313,11 @@ r.delete('/expenses/:id', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// ---------- bank ----------
+// ---------- bank & investments ----------
 r.get('/bank', wrap(async (req, res) => {
   const st = await acc.getSettings();
   const txns = await A.BankTxn.find().sort({ date: -1, _id: -1 }).limit(300).lean();
-  res.json({ balance: await acc.bankBalance(st), openingBalance: st?.openingBalance || 0, feePercent: st?.feePercent || 0, txns });
+  res.json({ balance: await acc.bankBalance(st), openingBalance: st?.openingBalance || 0, txns });
 }));
 
 const MANUAL = ['investment', 'withdrawal', 'other'];
@@ -199,37 +344,5 @@ r.get('/investments', wrap(async (req, res) => {
   const net = acc.summarize(await acc.collect(from, to)).netProfit;
   res.json({ rows, invested, withdrawn, netInvested: round(invested - withdrawn), allTimeProfit: net, returnPercent: invested > 0 ? round((net / invested) * 100) : null });
 }));
-
-// ---------- settlements ----------
-r.get('/settlements', wrap(async (req, res) => {
-  const status = ['pending', 'received', 'voided'].includes(req.query.status) ? req.query.status : null;
-  const rows = await A.Settlement.find(status ? { status } : {}).sort({ expectedAt: status === 'received' ? -1 : 1 }).limit(500).lean();
-  res.json(rows);
-}));
-
-r.patch('/settlements/:id', wrap(async (req, res) => {
-  const net = round(req.body?.net);
-  if (!Number.isFinite(net) || net < 0) throw fail(400, 'Enter the amount you expect to receive.');
-  const s = await A.Settlement.findOne({ _id: req.params.id, status: 'pending' });
-  if (!s) throw fail(409, 'Only waiting settlements can be changed.');
-  s.net = net;
-  s.fee = round(s.gross - net);
-  await s.save();
-  res.json(s);
-}));
-
-r.post('/settlements/:id/receive', wrap(async (req, res) => {
-  const s = await acc.receiveSettlement(req.params.id);
-  if (!s) throw fail(409, 'Already received or cancelled.');
-  res.json(s);
-}));
-
-// ---------- return / cancel inbox ----------
-r.get('/actions', wrap(async (req, res) => {
-  const status = req.query.status === 'done' ? 'done' : 'open';
-  res.json(await A.PendingAction.find({ status }).sort({ createdAt: status === 'open' ? 1 : -1 }).limit(100).lean());
-}));
-
-r.post('/actions/:id/resolve', wrap(async (req, res) => res.json(await acc.resolveAction(req.params.id, req.body))));
 
 module.exports = r;

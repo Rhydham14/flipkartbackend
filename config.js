@@ -43,10 +43,6 @@ const config = {
   flipkartSiteUrl: str('FLIPKART_SITE_URL', 'https://www.flipkart.com'),
   geminiBaseUrl: str('GEMINI_BASE_URL', 'https://generativelanguage.googleapis.com/v1beta'),
 
-  // Accounts: automatic stock, sales and bank updates (still off until 'Start accounts' is pressed in the app)
-  accountsEnabled: bool('ACCOUNTS_ENABLED', true),
-  settlementDays: num('SETTLEMENT_DAYS', 15), // days after shipping that Flipkart pays
-
   scheduler: {
     enabled: bool('SCHEDULER_ENABLED', true),
     everyMs: num('SYNC_EVERY_SECONDS', 60) * 1000,

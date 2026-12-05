@@ -1,8 +1,8 @@
-// Accounting data: stock ledger, sales, settlements, bank ledger, expenses and the return/cancel inbox.
+// Accounting data: stock ledger, sales, bank ledger and expenses (standalone, independent from Flipkart Hub).
 const mongoose = require('mongoose');
 const { Schema } = mongoose;
 
-// One document. Nothing is automatic until startedAt is set ("Start accounts" in the app).
+// One document. Nothing is recorded until startedAt is set ("Start accounts" in the app).
 const AccountSettings = mongoose.model(
   'AccountSettings',
   new Schema(
@@ -10,7 +10,7 @@ const AccountSettings = mongoose.model(
       key: { type: String, default: 'default', unique: true },
       startedAt: Date,
       openingBalance: { type: Number, default: 0 },
-      feePercent: { type: Number, default: 0 }, // Flipkart commission and fees taken out of each settlement
+      feePercent: { type: Number, default: 0 },
       settlementDays: Number,
     },
     { timestamps: true }
@@ -23,7 +23,8 @@ const InventoryItem = mongoose.model(
     {
       sku: { type: String, unique: true, index: true },
       title: String,
-      costPrice: { type: Number, default: 0 },
+      costPrice: { type: Number, default: 0 }, // purchase cost per unit
+      bankSettlement: { type: Number, default: 0 }, // expected bank settlement per unit
       stock: { type: Number, default: 0 },
       reorderLevel: { type: Number, default: 0 },
     },
@@ -49,7 +50,7 @@ const StockMove = mongoose.model(
   })()
 );
 
-// One row per shipped order.
+// One row per recorded sale.
 const Sale = mongoose.model(
   'Sale',
   new Schema(
@@ -58,8 +59,15 @@ const Sale = mongoose.model(
       orderId: String,
       shippedAt: { type: Date, index: true },
       amount: Number,
+      fee: Number, // optional fees/charges on the sale (undefined on legacy synced sales)
+      paidToBank: Boolean,
+      txnId: String,
+      returnTxnId: String,
+      note: String,
       items: [{ sku: String, title: String, quantity: Number, price: Number, cost: Number }],
-      voided: { type: Boolean, default: false }, // returned or cancelled before the money came
+      voided: { type: Boolean, default: false }, // returned or cancelled
+      returnedAt: Date,
+      returnAmount: Number,
     },
     { timestamps: true }
   )
