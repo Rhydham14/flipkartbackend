@@ -226,4 +226,27 @@ const ApiLog = mongoose.model(
   )
 );
 
-module.exports = { Credential, Shipment, Return, Listing, TrafficRow, TrafficImport, MarketCache, Advice, GeminiConfig, SyncState, ChangeLog, Task, MarketSnapshot, WatchQuery, ApiLog };
+const PushDevice = mongoose.model(
+  'PushDevice',
+  new Schema(
+    {
+      token: { type: String, unique: true, index: true },
+      platform: String,
+      lastSeenAt: { type: Date, default: Date.now },
+    },
+    { timestamps: true }
+  )
+);
+
+const PushSent = mongoose.model(
+  'PushSent',
+  new Schema(
+    {
+      key: { type: String, unique: true, index: true },
+      at: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 30 },
+    },
+    { versionKey: false }
+  )
+);
+
+module.exports = { Credential, Shipment, Return, Listing, TrafficRow, TrafficImport, MarketCache, Advice, GeminiConfig, SyncState, ChangeLog, Task, MarketSnapshot, WatchQuery, ApiLog, PushDevice, PushSent };
