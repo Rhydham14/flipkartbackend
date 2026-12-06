@@ -59,6 +59,10 @@ const Sale = mongoose.model(
       orderId: String,
       shippedAt: { type: Date, index: true },
       amount: Number,
+      expectedAmount: Number,
+      settlementConfirmed: Boolean, // false on newly synced Flipkart orders until seller confirms/adjusts
+      settlementAdjusted: { type: Boolean, default: false },
+      settlementUpdatedAt: Date,
       fee: Number, // optional fees/charges on the sale (undefined on legacy synced sales)
       paidToBank: Boolean,
       txnId: String,
@@ -165,6 +169,7 @@ const ProductSkuMap = mongoose.model(
           qty: { type: Number, default: 1, min: 1 },
         },
       ],
+      bankSettlement: Number, // optional expected settlement per 1 Flipkart unit (overrides Inventory)
       note: String,
     },
     { timestamps: true }
@@ -183,6 +188,7 @@ const ComboTemplate = mongoose.model(
           qty: { type: Number, default: 1, min: 1 },
         },
       ],
+      bankSettlement: Number, // optional expected settlement per 1 Flipkart unit (overrides Inventory)
       note: String,
     },
     { timestamps: true }

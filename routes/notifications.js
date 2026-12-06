@@ -31,4 +31,8 @@ r.delete('/register-push', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+r.post('/test-push', wrap(async (req, res) => {
+  res.json(await notifs.sendTestPush());
+}));
+
 module.exports = r;

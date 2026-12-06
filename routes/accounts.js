@@ -283,7 +283,8 @@ r.get('/sku-mappings', wrap(async (req, res) => {
         ogTitle: normItems.map((x) => `${x.ogTitle}${x.qty > 1 ? ` ×${x.qty}` : ''}`).join(' + '),
         ogStock: normItems[0]?.ogStock ?? null,
         ogCostPrice: totalCost,
-        ogBankSettlement: totalSettlement,
+        ogBankSettlement: typeof m.bankSettlement === 'number' && m.bankSettlement > 0 ? m.bankSettlement : totalSettlement,
+        customSettlement: typeof m.bankSettlement === 'number' && m.bankSettlement > 0 ? m.bankSettlement : null,
         totalUnits,
         isCombo: normItems.length > 1 || totalUnits > 1,
         listingTitle: lst?.title || null,
@@ -330,13 +331,23 @@ r.post('/sku-mappings', wrap(async (req, res) => {
         ? [{ ogSku: row.ogSku, qty: row.qty ?? 1 }]
         : [];
     const items = await validateAndMergeComboItems(rawItems, validOg);
-    ops.push({ flipkartSku, ogSku: items[0].ogSku, items, note });
+    const hasCustomSettle = row.bankSettlement !== undefined && row.bankSettlement !== '' && row.bankSettlement !== null;
+    const bankSettlement = hasCustomSettle ? round(row.bankSettlement) : undefined;
+    if (bankSettlement !== undefined && (!Number.isFinite(bankSettlement) || bankSettlement < 0)) {
+      throw fail(400, 'Bank settlement must be 0 or more.');
+    }
+    ops.push({ flipkartSku, ogSku: items[0].ogSku, items, note, bankSettlement });
   }
 
   for (const op of ops) {
+    const updateDoc = { flipkartSku: op.flipkartSku, ogSku: op.ogSku, items: op.items, note: op.note };
+    if (op.bankSettlement !== undefined) updateDoc.bankSettlement = op.bankSettlement;
     await A.ProductSkuMap.findOneAndUpdate(
       { flipkartSku: op.flipkartSku },
-      { $set: { flipkartSku: op.flipkartSku, ogSku: op.ogSku, items: op.items, note: op.note } },
+      {
+        $set: updateDoc,
+        ...(op.bankSettlement === undefined ? { $unset: { bankSettlement: '' } } : {}),
+      },
       { upsert: true, new: true }
     );
   }
@@ -377,26 +388,108 @@ r.post('/sales/sync', wrap(async (req, res) => {
   res.json({ ok: true, ...result });
 }));
 
+function formatSaleRow(s, sets) {
+  const st = sets?.get(s.shipmentId);
+  const cost = round((s.items || []).reduce((a, i) => a + (i.cost || 0) * (i.quantity || 1), 0));
+  const fee = typeof s.fee === 'number' ? (s.voided ? 0 : s.fee) : (st && st.status !== 'voided' ? st.fee || 0 : 0);
+  const settlementStatus = s.settlementConfirmed === false ? 'pending' : s.settlementAdjusted ? 'adjusted' : 'confirmed';
+  return {
+    ...s,
+    cost,
+    fee,
+    settlementStatus,
+    profit: s.voided ? 0 : round((s.amount || 0) - cost - fee),
+  };
+}
+
+async function applySaleSettlement(sale, bankSettlement, { saveDefault = false } = {}) {
+  const amt = round(bankSettlement);
+  if (!Number.isFinite(amt) || amt < 0) throw fail(400, 'Bank settlement must be 0 or more.');
+  if (sale.voided) throw fail(400, 'Cannot adjust settlement on a returned sale.');
+
+  const weights = (sale.items || []).map((i) => Math.max(0, i.price || 0) || Math.max(1, i.quantity || 1));
+  if (sale.items?.length) {
+    const nextPrices = autoSales.allocateAmount(amt, weights);
+    for (let i = 0; i < sale.items.length; i++) {
+      sale.items[i].price = nextPrices[i] ?? 0;
+    }
+  }
+
+  if (sale.expectedAmount === undefined || sale.expectedAmount === null) {
+    sale.expectedAmount = round(sale.amount || 0);
+  }
+  sale.amount = amt;
+  sale.settlementConfirmed = true;
+  sale.settlementAdjusted = round(sale.expectedAmount) !== amt;
+  sale.settlementUpdatedAt = new Date();
+
+  const net = round(Math.max(0, amt - (sale.fee || 0)));
+  if (sale.paidToBank !== false) {
+    let txn = sale.txnId ? await A.BankTxn.findById(sale.txnId) : null;
+    if (!txn) txn = await A.BankTxn.findOne({ ref: sale.shipmentId, category: 'sale', auto: true });
+    if (txn) {
+      if (net > 0) {
+        txn.amount = net;
+        await txn.save();
+        sale.txnId = String(txn._id);
+      } else {
+        await txn.deleteOne();
+        sale.txnId = undefined;
+      }
+    } else if (net > 0) {
+      const created = await A.BankTxn.create({
+        date: sale.shippedAt || new Date(),
+        type: 'credit',
+        amount: net,
+        category: 'sale',
+        ref: sale.shipmentId,
+        note: sale.note || `Flipkart sale ${sale.orderId || sale.shipmentId}`,
+        auto: true,
+      });
+      sale.txnId = String(created._id);
+    }
+  }
+
+  if (saveDefault && sale.items?.length) {
+    const fkSkus = [...new Set(sale.items.map((i) => String(i.flipkartSku || '').split(',')[0].trim()).filter(Boolean))];
+    if (fkSkus.length === 1 && !String(sale.items[0].flipkartSku || '').includes(',')) {
+      const fkSku = fkSkus[0];
+      const orderQty = Math.max(1, Number(sale.items[0].orderQty) || 1);
+      const perOrderUnit = round(amt / orderQty);
+      const mapUpdated = await A.ProductSkuMap.findOneAndUpdate(
+        { flipkartSku: fkSku },
+        { $set: { bankSettlement: perOrderUnit } }
+      );
+      if (!mapUpdated) {
+        const totalUnits = sale.items.reduce((a, i) => a + (Number(i.quantity) || 1), 0) || 1;
+        await A.InventoryItem.updateOne({ sku: fkSku }, { $set: { bankSettlement: round(amt / totalUnits) } });
+      }
+    }
+  }
+
+  await sale.save();
+  return sale;
+}
+
 r.get('/sales', wrap(async (req, res) => {
   const { from, to } = acc.parseRange(req.query);
-  const [sales, unmapped] = await Promise.all([
+  const [sales, pendingSales, unmapped] = await Promise.all([
     A.Sale.find({ shippedAt: { $gte: from, $lte: to } }).sort({ shippedAt: -1 }).limit(1000).lean(),
+    A.Sale.find({ voided: false, settlementConfirmed: false }).sort({ shippedAt: -1 }).limit(100).lean(),
     autoSales.getUnmappedDelivered(),
   ]);
-  const legacyIds = sales.filter((s) => typeof s.fee !== 'number').map((s) => s.shipmentId);
+  const legacyIds = [...sales, ...pendingSales].filter((s) => typeof s.fee !== 'number').map((s) => s.shipmentId);
   const sets = legacyIds.length
     ? new Map((await A.Settlement.find({ shipmentId: { $in: legacyIds } }).select('shipmentId fee status').lean()).map((s) => [s.shipmentId, s]))
     : new Map();
-  const rows = sales.map((s) => {
-    const st = sets.get(s.shipmentId);
-    const cost = round((s.items || []).reduce((a, i) => a + (i.cost || 0) * (i.quantity || 1), 0));
-    const fee = typeof s.fee === 'number' ? (s.voided ? 0 : s.fee) : (st && st.status !== 'voided' ? st.fee || 0 : 0);
-    return { ...s, cost, fee, profit: s.voided ? 0 : round(s.amount - cost - fee) };
-  });
+  const rows = sales.map((s) => formatSaleRow(s, sets));
+  const pendingSettlements = pendingSales.map((s) => formatSaleRow(s, sets));
   const live = rows.filter((x) => !x.voided);
   const units = live.reduce((a, x) => a + (x.items || []).reduce((b, i) => b + (i.quantity || 1), 0), 0);
   res.json({
     rows,
+    pendingSettlements,
+    pendingSettlementCount: pendingSettlements.length,
     unmappedCount: unmapped.orders.length,
     totals: {
       orders: live.length,
@@ -407,6 +500,33 @@ r.get('/sales', wrap(async (req, res) => {
       profit: round(live.reduce((a, x) => a + x.profit, 0)),
     },
   });
+}));
+
+r.patch('/sales/:id/settlement', wrap(async (req, res) => {
+  const sale = await A.Sale.findById(req.params.id);
+  if (!sale) throw fail(404, 'No such sale.');
+  const rawVal = req.body?.bankSettlement;
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    throw fail(400, 'Enter the bank settlement price.');
+  }
+  await applySaleSettlement(sale, rawVal, { saveDefault: !!req.body?.saveDefault });
+  res.json(formatSaleRow(sale.toObject(), null));
+}));
+
+r.post('/sales/confirm-settlements', wrap(async (req, res) => {
+  const entries = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (!entries.length) throw fail(400, 'No sales provided.');
+  let updated = 0;
+  for (const row of entries) {
+    if (row.bankSettlement === undefined || row.bankSettlement === null || row.bankSettlement === '') {
+      throw fail(400, 'Bank settlement is required for every sale.');
+    }
+    const sale = await A.Sale.findById(row.id);
+    if (!sale || sale.voided) continue;
+    await applySaleSettlement(sale, row.bankSettlement, { saveDefault: !!row.saveDefault });
+    updated++;
+  }
+  res.json({ ok: true, updated });
 }));
 
 r.post('/sales', wrap(async (req, res) => {
@@ -423,12 +543,14 @@ r.post('/sales', wrap(async (req, res) => {
     const inv = sku ? await A.InventoryItem.findOne({ sku }).select('title costPrice').lean() : null;
     const title = String(raw.title || inv?.title || sku || '').trim().slice(0, 200);
     if (!title) throw fail(400, 'Enter a product or SKU for each item.');
+    if (raw.price === undefined || raw.price === null || raw.price === '') throw fail(400, 'Bank settlement is required for every item.');
     const price = round(raw.price);
-    if (!Number.isFinite(price) || price < 0) throw fail(400, 'Item amount must be 0 or more.');
+    if (!Number.isFinite(price) || price < 0) throw fail(400, 'Bank settlement must be 0 or more.');
     items.push({ sku: inv ? sku : sku || undefined, title, quantity, price, cost: inv?.costPrice || 0 });
   }
 
-  const amount = b.amount !== undefined && b.amount !== '' ? money(b.amount, 'Sale amount') : money(items.reduce((a, i) => a + i.price, 0), 'Sale amount');
+  const amount = b.amount !== undefined && b.amount !== '' ? money(b.amount, 'Bank settlement') : round(items.reduce((a, i) => a + i.price, 0));
+  if (!Number.isFinite(amount) || amount < 0) throw fail(400, 'Bank settlement must be 0 or more.');
   const fee = round(b.fee || 0);
   if (!Number.isFinite(fee) || fee < 0) throw fail(400, 'Fees must be 0 or more.');
   const paidToBank = b.paidToBank !== false;
@@ -436,7 +558,19 @@ r.post('/sales', wrap(async (req, res) => {
   const orderId = String(b.orderId || '').trim().slice(0, 80) || shipmentId;
   const note = String(b.note || '').trim().slice(0, 300);
 
-  const sale = await A.Sale.create({ shipmentId, orderId, shippedAt: date, amount, fee, paidToBank, note, items });
+  const sale = await A.Sale.create({
+    shipmentId,
+    orderId,
+    shippedAt: date,
+    amount,
+    expectedAmount: amount,
+    settlementConfirmed: true,
+    settlementAdjusted: false,
+    fee,
+    paidToBank,
+    note,
+    items,
+  });
 
   for (const i of items) {
     if (i.sku) {
