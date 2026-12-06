@@ -76,20 +76,42 @@ const detailsOf = (x = {}) => {
 
 // ---------- products: your full catalogue (synced from Flipkart) + your sales ----------
 r.get('/products', wrap(async (req, res) => {
-  const { status, q } = req.query;
+  const { status, q, vertical } = req.query;
   const f = {};
   if (status) f.status = status;
+  if (vertical) f.vertical = vertical;
   if (q) {
     const rx = new RegExp(String(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    f.$or = [{ sku: rx }, { title: rx }];
+    f.$or = [{ sku: rx }, { title: rx }, { vertical: rx }, { categoryPath: rx }];
   }
-  const [listings, statuses, sales] = await Promise.all([
+  const [listings, statuses, verticals, sales] = await Promise.all([
     Listing.find(f).sort({ title: 1 }).lean(),
     Listing.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }, { $sort: { count: -1 } }]),
+    Listing.aggregate([
+      { $match: { vertical: { $exists: true, $nin: [null, ''] } } },
+      { $group: { _id: '$vertical', count: { $sum: 1 } } },
+      { $sort: { count: -1, _id: 1 } },
+    ]),
     Shipment.aggregate([
       { $match: { state: { $ne: 'CANCELLED' } } },
       { $unwind: '$items' },
-      { $group: { _id: '$items.sku', units: { $sum: '$items.quantity' }, revenue: { $sum: '$items.price' }, lastOrder: { $max: '$orderDate' } } },
+      {
+        $group: {
+          _id: '$items.sku',
+          orders: { $addToSet: '$shipmentId' },
+          units: { $sum: '$items.quantity' },
+          revenue: { $sum: '$items.price' },
+          lastOrder: { $max: '$orderDate' },
+        },
+      },
+      {
+        $project: {
+          orders: { $size: '$orders' },
+          units: 1,
+          revenue: 1,
+          lastOrder: 1,
+        },
+      },
     ]),
   ]);
   const bySku = Object.fromEntries(sales.map((x) => [x._id, x]));
@@ -107,7 +129,16 @@ r.get('/products', wrap(async (req, res) => {
   res.json({
     hasTraffic: tr.has,
     statuses: statuses.map((s) => ({ status: s._id, count: s.count })),
-    rows: listings.map(({ raw, ...l }) => ({ ...l, details: detailsOf(raw), traffic: traffic(l), units: bySku[l.sku]?.units || 0, revenue: bySku[l.sku]?.revenue || 0, lastOrder: bySku[l.sku]?.lastOrder })),
+    verticals: verticals.map((v) => ({ vertical: v._id, count: v.count })),
+    rows: listings.map(({ raw, ...l }) => ({
+      ...l,
+      details: detailsOf(raw),
+      traffic: traffic(l),
+      orders: bySku[l.sku]?.orders || 0,
+      units: bySku[l.sku]?.units || 0,
+      revenue: bySku[l.sku]?.revenue || 0,
+      lastOrder: bySku[l.sku]?.lastOrder,
+    })),
   });
 }));
 
@@ -181,6 +212,7 @@ r.get('/dashboard', wrap(async (req, res) => {
   const prevDaily = fill(2 * days - 1, days);
 
   const topImgs = Object.fromEntries((await Listing.find({ sku: { $in: topSkus.map((x) => x._id) }, imageUrl: { $ne: null } }).select('sku imageUrl').lean()).map((x) => [x.sku, x.imageUrl]));
+  const verticalSummary = await require('../lib/verticals').buildVerticalAnalytics({ days: req.query.days === 'all' ? 'all' : days, sort: 'orders' }).catch(() => null);
   const t = totals[0] || { revenue: 0, shipments: 0, units: 0 };
   const cancelled = byState.find((s) => s._id === 'CANCELLED')?.count || 0;
   const all = byState.reduce((a, s) => a + s.count, 0);
@@ -200,6 +232,7 @@ r.get('/dashboard', wrap(async (req, res) => {
     prevDaily,
     trend: trend.map((x) => ({ date: x._id, orders: x.orders, revenue: x.revenue })),
     topSkus: topSkus.map((x) => ({ sku: x._id, title: x.title, units: x.units, revenue: x.revenue, image: topImgs[x._id] })),
+    topVerticals: (verticalSummary?.verticals || []).filter((v) => v.name !== 'Not fetched yet').slice(0, 6).map(({ listings: _l, ...rest }) => rest),
     returnsByStatus,
     traffic: await (async () => { const { rows, ...t } = await require('./traffic').totals(); return t.has ? t : null; })(),
     lastSyncedAt: (await SyncState.findOne({ key: 'default' }).select('lastRunAt').lean())?.lastRunAt || lastSync?.syncedAt || null,

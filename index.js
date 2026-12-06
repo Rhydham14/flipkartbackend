@@ -30,6 +30,7 @@ app.use('/api/fulfilment', require('./routes/fulfilment'));
 app.use('/api/tasks', require('./routes/tasks'));
 app.use('/api/notifications', require('./routes/notifications'));
 app.use('/api/accounts', require('./routes/accounts'));
+app.use('/api/verticals', require('./routes/verticals'));
 app.use('/api', require('./routes/api'));
 
 // Last-resort error handler: never leak stack traces in production.

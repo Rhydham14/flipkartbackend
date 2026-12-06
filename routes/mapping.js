@@ -4,6 +4,7 @@ const express = require('express');
 const { Listing } = require('../models');
 const { fkOk } = require('../lib/flipkart');
 const { saveListingBatch, fillImages } = require('../lib/sync');
+const { parseProductPageMeta } = require('../lib/verticals');
 
 const r = express.Router();
 const wrap = (fn) => (req, res) =>
@@ -80,6 +81,7 @@ r.get('/lookup', wrap(async (req, res) => {
   const title = prod?.name || meta('og:title');
   if (!prod && !meta('og:title')) return res.json(out); // no product data on that page: wrong FSN
 
+  const pageMeta = parseProductPageMeta(html);
   res.json({
     ...out,
     found: true,
@@ -89,6 +91,10 @@ r.get('/lookup', wrap(async (req, res) => {
     price: prod?.offers?.price !== undefined ? Number(prod.offers.price) : undefined, // current price on Flipkart (best price)
     rating: prod?.aggregateRating?.ratingValue,
     ratingCount: prod?.aggregateRating?.ratingCount,
+    vertical: pageMeta.vertical || null,
+    verticalRaw: pageMeta.verticalRaw || null,
+    categoryPath: pageMeta.categoryPath || null,
+    subCategory: pageMeta.subCategory || null,
   });
 }));
 
