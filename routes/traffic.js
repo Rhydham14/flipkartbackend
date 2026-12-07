@@ -1,6 +1,6 @@
 const express = require('express');
 const { TrafficRow, TrafficImport } = require('../models');
-const { importReport } = require('../lib/traffic');
+const { importReport, dedupeExistingTraffic, loadListingIndex } = require('../lib/traffic');
 
 const r = express.Router();
 const wrap = (fn) => (req, res) =>
@@ -18,7 +18,7 @@ r.post('/upload', express.raw({ type: '*/*', limit: '25mb' }), wrap(async (req, 
 // Totals: per-product rows win; otherwise use whole-account total rows.
 async function totals() {
   const rows = await TrafficRow.find().select('-_id -__v').lean();
-  const per = rows.filter((x) => x.sku || x.fsn || x.listingId || x.title);
+  const per = rows.filter((x) => x.sku || x.fsn || x.listingId || (x.title && !/^(grand\s*)?totals?$|^summary$|^overall$/i.test(x.title.trim())));
   const use = per.length ? per : rows;
   const sum = (k) => use.reduce((a, x) => a + (x[k] || 0), 0);
   const dates = use.map((x) => x.date).filter(Boolean).sort();
@@ -32,6 +32,12 @@ r.get('/summary', wrap(async (req, res) => {
   const imports = await TrafficImport.find().sort({ importedAt: -1 }).limit(10).lean();
   const { rows, ...rest } = t;
   res.json({ ...rest, imports });
+}));
+
+r.post('/dedupe', wrap(async (req, res) => {
+  const idx = await loadListingIndex();
+  const removed = await dedupeExistingTraffic(idx);
+  res.json({ ok: true, removed });
 }));
 
 r.delete('/data', wrap(async (req, res) => {
