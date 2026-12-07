@@ -28,8 +28,27 @@ async function totals() {
 }
 
 r.get('/summary', wrap(async (req, res) => {
-  const t = await totals();
-  const imports = await TrafficImport.find().sort({ importedAt: -1 }).limit(10).lean();
+  const [t, rawImports] = await Promise.all([
+    totals(),
+    TrafficImport.find().sort({ importedAt: -1 }).limit(10).lean(),
+  ]);
+  const missingRange = rawImports.some((i) => !i.fromDate || !i.toDate);
+  let rangeByFile = new Map();
+  if (missingRange) {
+    const agg = await TrafficRow.aggregate([
+      { $match: { date: { $exists: true, $nin: [null, ''] }, fileName: { $exists: true, $nin: [null, ''] } } },
+      { $group: { _id: '$fileName', fromDate: { $min: '$date' }, toDate: { $max: '$date' } } },
+    ]);
+    rangeByFile = new Map(agg.map((x) => [x._id, { fromDate: x.fromDate, toDate: x.toDate }]));
+  }
+  const imports = rawImports.map((i) => {
+    const fallback = rangeByFile.get(i.fileName);
+    return {
+      ...i,
+      fromDate: i.fromDate || fallback?.fromDate || null,
+      toDate: i.toDate || fallback?.toDate || null,
+    };
+  });
   const { rows, ...rest } = t;
   res.json({ ...rest, imports });
 }));

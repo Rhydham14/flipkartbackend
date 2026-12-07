@@ -119,7 +119,7 @@ const TrafficRow = mongoose.model(
 
 const TrafficImport = mongoose.model(
   'TrafficImport',
-  new Schema({ fileName: String, source: String, rows: Number, perProduct: Boolean, unrecognisedColumns: [String], hash: String, importedAt: Date })
+  new Schema({ fileName: String, source: String, rows: Number, perProduct: Boolean, unrecognisedColumns: [String], hash: String, fromDate: String, toDate: String, importedAt: Date })
 );
 
 const MarketCache = mongoose.model(
