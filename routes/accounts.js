@@ -171,8 +171,15 @@ r.delete('/inventory/:sku/moves/:moveId', wrap(async (req, res) => {
 }));
 
 r.delete('/inventory/:sku', wrap(async (req, res) => {
-  const item = await A.InventoryItem.findOneAndDelete({ sku: req.params.sku });
+  const sku = req.params.sku;
+  const hasSale = await A.Sale.exists({ 'items.sku': sku });
+  if (hasSale) throw fail(409, 'This product is linked to recorded sales. Delete those sales first.');
+  const item = await A.InventoryItem.findOneAndDelete({ sku });
   if (!item) throw fail(404, 'No such product.');
+  const moves = await A.StockMove.find({ sku }).select('ref').lean();
+  const refs = moves.map((m) => m.ref).filter(Boolean);
+  await A.StockMove.deleteMany({ sku });
+  if (refs.length) await A.BankTxn.deleteMany({ ref: { $in: refs }, category: 'stock_purchase', auto: true });
   res.json({ ok: true });
 }));
 
@@ -235,7 +242,7 @@ r.post('/sales', wrap(async (req, res) => {
   if (!Number.isFinite(fee) || fee < 0) throw fail(400, 'Fees must be 0 or more.');
   const paidToBank = b.paidToBank !== false;
   const ref = 'sale:' + Date.now() + ':' + Math.random().toString(36).slice(2, 8);
-  const orderId = String(b.orderId || '').trim().slice(0, 80) || ref;
+  const orderId = String(b.orderId || '').trim().slice(0, 80) || undefined;
   const note = String(b.note || '').trim().slice(0, 300);
 
   const sale = await A.Sale.create({
@@ -249,19 +256,26 @@ r.post('/sales', wrap(async (req, res) => {
     items,
   });
 
+  // Aggregate by SKU so duplicate lines in one sale still deduct full stock cleanly.
+  const stockBySku = new Map();
   for (const i of items) {
-    if (i.sku) {
-      await acc.moveStock({
-        sku: i.sku,
-        qty: -i.quantity,
-        type: 'sale',
-        ref,
-        note: `Sale ${orderId}`,
-        title: i.title,
-        at: date,
-        createIfMissing: false,
-      });
-    }
+    if (!i.sku) continue;
+    const cur = stockBySku.get(i.sku) || { qty: 0, title: i.title, cost: i.cost };
+    cur.qty += i.quantity;
+    stockBySku.set(i.sku, cur);
+  }
+  for (const [sku, info] of stockBySku.entries()) {
+    await acc.moveStock({
+      sku,
+      qty: -info.qty,
+      type: 'sale',
+      ref,
+      note: `Sale ${orderId || ref}`,
+      title: info.title,
+      at: date,
+      unitCost: info.cost,
+      createIfMissing: false,
+    });
   }
 
   const net = round(amount - fee);
@@ -272,7 +286,7 @@ r.post('/sales', wrap(async (req, res) => {
       amount: net,
       category: 'sale',
       ref,
-      note: note || `Sale ${orderId}`,
+      note: note || `Sale ${orderId || ref}`,
       auto: true,
     });
     sale.txnId = String(t._id);
@@ -286,11 +300,22 @@ r.patch('/sales/:id', wrap(async (req, res) => {
   const sale = await A.Sale.findById(req.params.id);
   if (!sale) throw fail(404, 'No such sale.');
   if (sale.voided) throw fail(400, 'Cannot edit a returned sale.');
-  const amt = round(req.body?.amount ?? req.body?.bankSettlement);
+
+  const b = req.body || {};
+  const rawAmt = b.amount ?? b.bankSettlement;
+  const amt = rawAmt !== undefined ? round(rawAmt) : round(sale.amount || 0);
   if (!Number.isFinite(amt) || amt < 0) throw fail(400, 'Amount must be 0 or more.');
 
-  const weights = (sale.items || []).map((i) => Math.max(0, i.price || 0) || Math.max(1, i.quantity || 1));
-  if (sale.items?.length) {
+  const fee = b.fee !== undefined ? round(b.fee) : round(sale.fee || 0);
+  if (!Number.isFinite(fee) || fee < 0) throw fail(400, 'Fees must be 0 or more.');
+
+  if (b.date !== undefined) sale.shippedAt = dateOrNow(b.date);
+  if (b.orderId !== undefined) sale.orderId = String(b.orderId || '').trim().slice(0, 80) || undefined;
+  if (b.note !== undefined) sale.note = String(b.note || '').trim().slice(0, 300);
+  if (b.paidToBank !== undefined) sale.paidToBank = b.paidToBank !== false;
+
+  if (rawAmt !== undefined && sale.items?.length) {
+    const weights = sale.items.map((i) => Math.max(0, i.price || 0) || Math.max(1, i.quantity || 1));
     const wSum = weights.reduce((a, w) => a + w, 0);
     let assigned = 0;
     for (let i = 0; i < sale.items.length; i++) {
@@ -306,31 +331,39 @@ r.patch('/sales/:id', wrap(async (req, res) => {
   }
 
   sale.amount = amt;
-  const net = round(Math.max(0, amt - (sale.fee || 0)));
-  if (sale.paidToBank !== false) {
-    let txn = sale.txnId ? await A.BankTxn.findById(sale.txnId) : null;
-    if (!txn && sale.ref) txn = await A.BankTxn.findOne({ ref: sale.ref, category: 'sale', auto: true });
+  sale.fee = fee;
+
+  if (b.date !== undefined && sale.ref) {
+    await A.StockMove.updateMany({ ref: sale.ref, type: 'sale' }, { $set: { at: sale.shippedAt } });
+  }
+
+  const net = round(Math.max(0, amt - fee));
+  let txn = sale.txnId ? await A.BankTxn.findById(sale.txnId) : null;
+  if (!txn && sale.ref) txn = await A.BankTxn.findOne({ ref: sale.ref, category: 'sale', auto: true });
+
+  if (sale.paidToBank !== false && net > 0) {
+    const txnNote = sale.note || `Sale ${sale.orderId || sale.ref || ''}`.trim();
     if (txn) {
-      if (net > 0) {
-        txn.amount = net;
-        await txn.save();
-        sale.txnId = String(txn._id);
-      } else {
-        await txn.deleteOne();
-        sale.txnId = undefined;
-      }
-    } else if (net > 0) {
+      txn.amount = net;
+      txn.date = sale.shippedAt || txn.date;
+      txn.note = txnNote;
+      await txn.save();
+      sale.txnId = String(txn._id);
+    } else {
       const created = await A.BankTxn.create({
         date: sale.shippedAt || new Date(),
         type: 'credit',
         amount: net,
         category: 'sale',
         ref: sale.ref || String(sale._id),
-        note: sale.note || `Sale ${sale.orderId || ''}`.trim(),
+        note: txnNote,
         auto: true,
       });
       sale.txnId = String(created._id);
     }
+  } else if (txn) {
+    await txn.deleteOne();
+    sale.txnId = undefined;
   }
 
   await sale.save();
@@ -356,14 +389,17 @@ r.post('/sales/:id/return', wrap(async (req, res) => {
     const bySku = new Map();
     for (const it of sale.items || []) {
       if (!it.sku) continue;
-      const cur = bySku.get(it.sku) || { qty: 0, title: it.title };
-      cur.qty += Math.max(0, Math.floor(Number(it.quantity) || 0));
+      const cur = bySku.get(it.sku) || { qty: 0, costSum: 0, title: it.title };
+      const q = Math.max(0, Math.floor(Number(it.quantity) || 0));
+      cur.qty += q;
+      cur.costSum += q * (Number(it.cost) || 0);
       bySku.set(it.sku, cur);
     }
     for (const [sku, info] of bySku.entries()) {
       const asked = Number(b.quantities?.[sku] ?? info.qty);
       const qty = Math.max(0, Math.min(Number.isFinite(asked) ? Math.floor(asked) : 0, info.qty));
       if (qty > 0) {
+        const unitCost = info.qty > 0 ? round(info.costSum / info.qty) : undefined;
         await acc.moveStock({
           sku,
           qty,
@@ -372,6 +408,7 @@ r.post('/sales/:id/return', wrap(async (req, res) => {
           note: note || `Return ${sale.orderId || ''}`.trim(),
           title: info.title,
           at: date,
+          unitCost,
           createIfMissing: false,
         });
       }
@@ -436,14 +473,18 @@ r.post('/expenses', wrap(async (req, res) => {
 r.delete('/expenses/:id', wrap(async (req, res) => {
   const e = await A.Expense.findByIdAndDelete(req.params.id);
   if (e?.txnId) await A.BankTxn.findByIdAndDelete(e.txnId);
+  await A.BankTxn.deleteMany({ ref: 'exp:' + req.params.id, auto: true });
   res.json({ ok: true });
 }));
 
 // ---------- bank & investments ----------
 r.get('/bank', wrap(async (req, res) => {
   const st = await acc.getSettings();
-  const txns = await A.BankTxn.find().sort({ date: -1, _id: -1 }).limit(300).lean();
-  res.json({ balance: await acc.bankBalance(st), openingBalance: st?.openingBalance || 0, txns });
+  const [summary, txns] = await Promise.all([
+    acc.bankSummary(st),
+    A.BankTxn.find().sort({ date: -1, _id: -1 }).limit(300).lean(),
+  ]);
+  res.json({ ...summary, openingBalance: st?.openingBalance || 0, txns });
 }));
 
 const MANUAL = ['investment', 'withdrawal', 'other'];
@@ -466,7 +507,7 @@ r.get('/investments', wrap(async (req, res) => {
   const rows = await A.BankTxn.find({ category: { $in: ['investment', 'withdrawal'] } }).sort({ date: -1 }).lean();
   const invested = round(rows.filter((x) => x.category === 'investment').reduce((a, x) => a + x.amount, 0));
   const withdrawn = round(rows.filter((x) => x.category === 'withdrawal').reduce((a, x) => a + x.amount, 0));
-  const { from, to } = { from: new Date(0), to: new Date() };
+  const { from, to } = { from: new Date(0), to: new Date(Date.now() + 864e5) };
   const net = acc.summarize(await acc.collect(from, to)).netProfit;
   res.json({ rows, invested, withdrawn, netInvested: round(invested - withdrawn), allTimeProfit: net, returnPercent: invested > 0 ? round((net / invested) * 100) : null });
 }));
