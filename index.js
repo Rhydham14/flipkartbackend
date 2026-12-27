@@ -16,23 +16,13 @@ app.use(express.json({ limit: config.bodyLimit }));
 
 // Open endpoints: health check for the host, and login.
 app.get('/health', (req, res) => res.json({ ok: mongoose.connection.readyState === 1 }));
-app.get('/', (req, res) => res.json({ ok: true, service: 'flipkartbackend' }));
+app.get('/', (req, res) => res.json({ ok: true, service: 'accounts-backend' }));
 app.post('/api/auth/login', login);
 app.get('/api/auth/status', (req, res) => res.json({ required: authEnabled() }));
 
 app.use('/api', requireAuth);
-app.use('/api/actions', require('./routes/actions'));
-app.use('/api/traffic', require('./routes/traffic'));
-app.use('/api/advice', require('./routes/advice'));
-app.use('/api/gemini', require('./routes/gemini'));
-app.use('/api/mapping', require('./routes/mapping'));
-app.use('/api/fulfilment', require('./routes/fulfilment'));
-app.use('/api/tasks', require('./routes/tasks'));
-app.use('/api/notifications', require('./routes/notifications'));
 app.use('/api/accounts', require('./routes/accounts'));
-app.use('/api/verticals', require('./routes/verticals'));
-app.use('/api/predictions', require('./routes/predictions'));
-app.use('/api', require('./routes/api'));
+app.use('/api/gemini', require('./routes/gemini'));
 
 // Last-resort error handler: never leak stack traces in production.
 app.use((err, req, res, next) => {
@@ -49,7 +39,6 @@ mongoose
   .then(() => {
     console.log('MongoDB connected');
     server = app.listen(config.port, config.host, () => console.log(`API on http://${config.host}:${config.port}`));
-    if (config.scheduler.enabled) require('./lib/scheduler').start();
   })
   .catch((e) => {
     console.error('MongoDB connection failed:', e.message);

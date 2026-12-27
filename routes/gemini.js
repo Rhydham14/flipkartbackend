@@ -1,5 +1,6 @@
 const express = require('express');
-const { GeminiConfig, Listing, Shipment, Advice } = require('../models');
+const { GeminiConfig, InventoryItem, Sale, Expense } = require('../models/accounts');
+const acc = require('../lib/accounts');
 const gem = require('../lib/gemini');
 
 const r = express.Router();
@@ -39,53 +40,45 @@ r.delete('/key', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// Compact, customer-free snapshot of the store, only sent when the seller turns "Include my store data" on.
-async function storeSummary() {
-  const since = new Date(Date.now() - 30 * 864e5);
-  const [byStatus, top, low, orders, advice, recent] = await Promise.all([
-    Listing.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
-    Shipment.aggregate([
-      { $match: { orderDate: { $gte: since }, state: { $ne: 'CANCELLED' } } },
-      { $unwind: '$items' },
-      { $group: { _id: '$items.sku', title: { $first: '$items.title' }, units: { $sum: '$items.quantity' }, revenue: { $sum: '$items.price' } } },
-      { $sort: { revenue: -1 } },
-      { $limit: 5 },
-    ]),
-    Listing.find({ status: 'ACTIVE', stock: { $lte: 10 } }).select('sku title stock').limit(8).lean(),
-    Shipment.aggregate([
-      { $match: { orderDate: { $gte: since } } },
-      { $group: { _id: '$state', n: { $sum: 1 }, amount: { $sum: '$amount' } } },
-    ]),
-    Advice.find().select('sku title price suggestions').limit(16).lean(),
-    Shipment.find().sort({ orderDate: -1 }).limit(8).select('orderIds orderDate state amount items').lean(),
+// Compact summary of standalone Accounts data, only sent when the user enables "Include my accounts data".
+async function accountsSummary() {
+  const from = new Date(Date.now() - 30 * 864e5);
+  const to = new Date();
+  const [st, data, items, recentSales, expenses] = await Promise.all([
+    acc.getSettings(),
+    acc.collect(from, to),
+    InventoryItem.find().select('sku title stock costPrice bankSettlement reorderLevel').lean(),
+    Sale.find().sort({ shippedAt: -1 }).limit(8).select('orderId shippedAt amount fee voided').lean(),
+    Expense.find({ date: { $gte: from, $lte: to } }).select('category amount').lean(),
   ]);
-  const lines = [];
-  lines.push('Listings by status: ' + byStatus.map((s) => `${s._id}=${s.n}`).join(', '));
-  lines.push('Orders in last 30 days by state: ' + (orders.map((s) => `${s._id}=${s.n} (₹${Math.round(s.amount)})`).join(', ') || 'none'));
-  if (recent.length) {
-    lines.push(
-      'Most recent orders (newest first): ' +
-        recent.map((o) => `${o.orderDate ? o.orderDate.toISOString().slice(0, 10) : '?'} ${o.state} ${(o.items || []).map((i) => `${i.sku} x${i.quantity}`).join('+')} ₹${Math.round(o.amount || 0)}`).join('; ')
-    );
+  if (!acc.isStarted(st)) return 'Accounts have not been started yet.';
+  const balance = await acc.bankBalance(st);
+  const sum = acc.summarize(data);
+  const low = items.filter((i) => i.stock <= 0 || (i.reorderLevel > 0 && i.stock <= i.reorderLevel));
+  const expByCat = {};
+  expenses.forEach((e) => { expByCat[e.category || 'Other'] = Math.round((expByCat[e.category || 'Other'] || 0) + (e.amount || 0)); });
+  const lines = [
+    `Bank balance: ₹${Math.round(balance)} (opening: ₹${Math.round(st.openingBalance || 0)})`,
+    `Last 30 days P&L: Sales ₹${Math.round(sum.revenue)} (${sum.orders} sales), COGS ₹${Math.round(sum.cogs)}, Fees ₹${Math.round(sum.fees)}, Expenses ₹${Math.round(sum.expenses)}, Returns ₹${Math.round(sum.returnsAndPenalties)}, Net Profit ₹${Math.round(sum.netProfit)}`,
+    `Inventory SKUs (${items.length}): ${items.slice(0, 15).map((i) => `${i.sku}="${String(i.title || '').slice(0, 35)}" stock=${i.stock} cost=₹${i.costPrice || 0} settle=₹${i.bankSettlement || 0}`).join('; ')}`,
+  ];
+  if (low.length) lines.push(`Low/out of stock: ${low.map((i) => `${i.sku}=${i.stock}`).join(', ')}`);
+  if (Object.keys(expByCat).length) lines.push(`Expenses by category (30d): ${Object.entries(expByCat).map(([k, v]) => `${k}=₹${v}`).join(', ')}`);
+  if (recentSales.length) {
+    lines.push(`Recent sales: ${recentSales.map((s) => `${s.shippedAt ? s.shippedAt.toISOString().slice(0, 10) : '?'} ${s.orderId || ''} ₹${Math.round(s.amount || 0)}${s.voided ? ' (returned)' : ''}`).join('; ')}`);
   }
-  if (top.length) lines.push('Top products (30 days): ' + top.map((t) => `${t._id} "${String(t.title).slice(0, 50)}" ${t.units} units ₹${Math.round(t.revenue)}`).join('; '));
-  if (low.length) lines.push('Low stock: ' + low.map((l) => `${l.sku}=${l.stock}`).join(', '));
-  const tips = advice.flatMap((a) => (a.suggestions || []).filter((s) => ['warn', 'tip'].includes(s.level)).slice(0, 2).map((s) => `${a.sku}: ${s.area}: ${s.text}`)).slice(0, 12);
-  if (tips.length) lines.push('Current app suggestions:\n- ' + tips.join('\n- '));
   return lines.join('\n').slice(0, 5000);
 }
 
-const SYSTEM = `You are the assistant inside "Seller Hub Pro", a dashboard for a small Indian Flipkart seller who is not technical.
+const SYSTEM = `You are the accounting assistant inside "Accounts Pro", a simple bookkeeping app for an Indian seller.
 Use simple words and short answers. Use Indian rupees (₹). Be practical and honest.
-You cannot change anything in their Flipkart account; they make changes in the app or in Seller Hub.
-Never invent numbers or facts about their store. If store data was not provided below, say you do not have it and tell them to switch on "Include my store data".
-When writing product titles or descriptions, follow normal Flipkart listing practice and never make claims the seller cannot support.`;
+Never invent numbers or facts about their books. If accounts data was not provided below, say you do not have it and tell them to switch on "Include my accounts data".`;
 
 r.post('/chat', wrap(async (req, res) => {
   const messages = (req.body?.messages || []).filter((m) => m && m.text).slice(-20);
   if (!messages.length) return res.status(400).json({ error: 'Type a question first.' });
   let system = SYSTEM;
-  if (req.body?.includeStore) system += '\n\nSTORE DATA (from the seller\'s own account, no customer details):\n' + (await storeSummary());
+  if (req.body?.includeStore) system += '\n\nACCOUNTS DATA:\n' + (await accountsSummary());
   res.json(await gem.chat({ messages, system }));
 }));
 
@@ -94,17 +87,8 @@ r.post('/image', wrap(async (req, res) => {
   const prompt = String(req.body?.prompt || '').trim();
   if (prompt.length < 3) return res.status(400).json({ error: 'Describe the image you want.' });
   const aspect = ASPECT[req.body?.aspect] || ASPECT['1:1'];
-  let reference;
-  if (req.body?.sku) {
-    const l = await Listing.findOne({ sku: req.body.sku }).select('imageUrl').lean();
-    if (l?.imageUrl) {
-      const url = l.imageUrl.replace('/image/200/200/', '/image/416/416/');
-      const resp = await fetch(url, { signal: AbortSignal.timeout(20000) });
-      if (resp.ok) reference = { mimeType: resp.headers.get('content-type') || 'image/jpeg', data: Buffer.from(await resp.arrayBuffer()).toString('base64') };
-    }
-  }
-  const full = `${prompt}\n\nFormat: ${aspect} image. ${reference ? 'Use the attached photo as the product reference and keep the product itself looking exactly the same.' : ''} Do not add any text, watermarks or logos unless asked.`;
-  res.json(await gem.image({ prompt: full, reference }));
+  const full = `${prompt}\n\nFormat: ${aspect} image. Do not add any text, watermarks or logos unless asked.`;
+  res.json(await gem.image({ prompt: full }));
 }));
 
 module.exports = r;

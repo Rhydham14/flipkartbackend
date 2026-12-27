@@ -1,10 +1,10 @@
-# Render Blueprint: backend API only. Database is MongoDB Atlas, frontend is on Vercel.
+# Render Blueprint: standalone accounting backend API. Database is MongoDB Atlas, frontend is on Vercel.
 # Secrets marked sync:false are entered in the Render dashboard, never committed.
 services:
   - type: web
     name: flipkartbackend
     runtime: node
-    plan: free # the free plan sleeps when idle, which pauses the background sync; use starter to keep it always on
+    plan: free
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /health
@@ -27,5 +27,3 @@ services:
         generateValue: true
       - key: CORS_ORIGIN
         sync: false
-      - key: FLIPKART_BASE_URL
-        value: https://api.flipkart.net

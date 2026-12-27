@@ -1,4 +1,4 @@
-// Every setting the server needs comes from the environment (server/.env locally, the host's settings in production).
+// Every setting the server needs comes from the environment (.env locally, Render env vars in production).
 // Required values stop the server at start-up with a clear message instead of failing later.
 require('dotenv').config();
 
@@ -14,7 +14,6 @@ const num = (name, fallback) => {
   if (!Number.isFinite(v)) throw new Error(`${name} must be a number`);
   return v;
 };
-const bool = (name, fallback) => ['1', 'true', 'yes', 'on'].includes(String(str(name, String(fallback))).toLowerCase());
 const list = (name, fallback) => str(name, fallback).split(',').map((s) => s.trim()).filter(Boolean);
 
 const isProd = str('NODE_ENV', 'development') === 'production';
@@ -38,18 +37,7 @@ const config = {
   corsOrigins: list('CORS_ORIGIN', ''),
   bodyLimit: str('BODY_LIMIT', '2mb'),
 
-  flipkartBaseUrl: str('FLIPKART_BASE_URL', 'https://api.flipkart.net'),
-  flipkartSellerHubUrl: str('FLIPKART_SELLER_HUB_URL', 'https://seller.flipkart.com/'),
-  flipkartSiteUrl: str('FLIPKART_SITE_URL', 'https://www.flipkart.com'),
   geminiBaseUrl: str('GEMINI_BASE_URL', 'https://generativelanguage.googleapis.com/v1beta'),
-
-  scheduler: {
-    enabled: bool('SCHEDULER_ENABLED', true),
-    everyMs: num('SYNC_EVERY_SECONDS', 60) * 1000,
-    recentEveryMs: num('SYNC_RECENT_EVERY_MINUTES', 15) * 60 * 1000,
-    allEveryMs: num('SYNC_ALL_EVERY_HOURS', 24) * 60 * 60 * 1000,
-    maxBackoffMs: num('SYNC_MAX_BACKOFF_MINUTES', 10) * 60 * 1000,
-  },
 };
 
 if (missing.length) {
